@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{OnceLock};
 
 use include_dir::{include_dir, Dir};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 
 #[derive(Debug, Deserialize)]
@@ -14,7 +14,7 @@ pub struct Module {
     pub tasks: HashMap<String, Task>,
 }
 
-#[derive(Debug, Deserialize,)]
+#[derive(Debug, Clone, Serialize, Deserialize,)]
 pub struct Task {
     pub agent: String,
     pub story_points: u32,

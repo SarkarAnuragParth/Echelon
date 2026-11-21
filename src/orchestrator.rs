@@ -11,6 +11,7 @@ use crate::agent_runtime::{AgentRuntime};
 use crate::conversation_utils::{self, DumpMsg};
 use crate::model_client::{ModelConfig, ModelClient, SharedModelClient};
 use crate::providers::MockModelClient;
+use crate::state_store;
 use crate::tools::graph::{Graph, State};
 use crate::prompts::{Module, load_module, AgentPrompt, agent_system_prompt};
 use crate::tool_execution_handler::{ToolExecutionHandler};
@@ -32,12 +33,14 @@ pub async fn start(provider: Option<&str>, project_path: PathBuf){
 
 async fn execute_module(module_path: &str, project_path: &Path, model_client: Arc<dyn ModelClient>) {
     let module = load_module(project_path.join(module_path)).unwrap();
+    let module_id = module.id.clone();
     let graph = Arc::new(std::sync::Mutex::new(create_graph_from_module(module)));
     //let top_ord_nodes = graph.lock().await.ord_nodes.clone();
     let mut set =JoinSet::new();
     let graph_clone = Arc::clone(&graph);
     let tool_execution_handler = Arc::new(ToolExecutionHandler::new(project_path, graph_clone));
     let (dump_tx, dump_handle) = conversation_utils::spawn(project_path.to_path_buf());
+    let snapshots = state_store::spawn(project_path.join(".echelon/state/state.json"), Arc::clone(&graph), 1, module_id);
     loop {
         while set.len() < CONCURRENY_LIMIT {
             
@@ -60,7 +63,7 @@ async fn execute_module(module_path: &str, project_path: &Path, model_client: Ar
                     parents_state = graph.lock().unwrap().check_dependencies_state(&node);
                 }
 
-                *graph.lock().unwrap().node_state.get_mut(&node).unwrap() = State::Executing;                
+                graph.lock().unwrap().set_state(&node, State::Executing);                
                 let graph_clone = Arc::clone(&graph);
                 
                 let handler = Arc::clone(&tool_execution_handler);
@@ -83,6 +86,7 @@ async fn execute_module(module_path: &str, project_path: &Path, model_client: Ar
     // Every node's sender is gone by now; dropping ours lets the writer finish what is queued.
     drop(dump_tx);
     let _ = dump_handle.await;
+    snapshots.finish().await;
 }
 
 async fn execute_node_or_wait(node: String, handler: Arc<ToolExecutionHandler>, graph: Arc<Mutex<Graph>>,  model_client: Arc<dyn ModelClient>, project_path: PathBuf, dump_tx: mpsc::Sender<DumpMsg>){
@@ -92,6 +96,7 @@ async fn execute_node_or_wait(node: String, handler: Arc<ToolExecutionHandler>, 
     let task = lock.nodes.get(&node).unwrap();
     (task.agent.clone(), Arc::clone(&task.task_prompt), task.temperature)
     };
+    // attempt stays 1 until retries add an attempt counter to the graph state.
     let _ = dump_tx.send(DumpMsg::Attempt { agent: agent_name.clone(), node_id: node.clone(), attempt: 1 }).await;
     let content = resolve_task_prompt(task_prompt, &project_path);
     let agent: &AgentPrompt = agent_system_prompt(&agent_name).unwrap();
@@ -129,7 +134,8 @@ fn create_graph_from_module(module: Module) -> Graph{
     let mut g = Graph{
         nodes: module.tasks,
         ord_nodes: vec!(),
-        node_state: states
+        node_state: states,
+        changed: Default::default(),
     };
     g.topological_sort();
     g

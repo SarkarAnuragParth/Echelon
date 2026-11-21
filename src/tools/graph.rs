@@ -1,7 +1,8 @@
 use std::fs::File;
 use std::sync::Arc;
 use std::collections::HashMap;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 use serde_json::{json, Value};
 
 use super::{definition, parse_args, require_non_empty, ToolGroup};
@@ -10,17 +11,21 @@ use crate::prompts::Task;
 
 const EXCHANGE_NODE_TEMPLATE: &str = include_str!("../../prompts/prompt_templates/exchange_node.md");
 
-#[derive(PartialEq, Clone)]
+#[derive(PartialEq, Clone, Serialize, Deserialize)]
 pub enum State {
     Waiting,
     Executing,
     Completed(String),
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Graph {
     pub nodes: HashMap<String, Task>,
+    #[serde(skip)]
     pub ord_nodes: Vec<String>,
-    pub node_state: HashMap<String, State>
+    pub node_state: HashMap<String, State>,
+    #[serde(skip)]
+    pub changed: Arc<Notify>,
 }
 
 #[derive(Deserialize)]
@@ -120,9 +125,14 @@ impl Graph{
         }
     }
 
+    pub fn set_state(&mut self, node: &String, state: State) {
+        *self.node_state.get_mut(node).unwrap() = state;
+        self.changed.notify_one();
+    }
+
     fn complete_task(&mut self, node: &String, summary: String) {
 
-        *self.node_state.get_mut(node).unwrap() = State::Completed(summary);
+        self.set_state(node, State::Completed(summary));
     }
 
     fn create_exchange_node(&mut self, ctx: &ToolCallContext, target_agent: String, message: String, context:String) {
@@ -157,9 +167,7 @@ impl Graph{
         let task: Task = Task{agent:target_agent.clone(), story_points: 1, depends_on: vec!(), task_prompt: task_prompt, temperature:0.05};
         self.nodes.insert(node_id.clone(), task);
         self.ord_nodes.push(node_id);
-
-
-        
+        self.changed.notify_one();
 
     }
 
@@ -175,6 +183,7 @@ impl Graph{
         task_prompt: task_prompt, temperature: 0.1};
         self.nodes.insert(node_id.clone(), task);
         self.ord_nodes.push(node_id);
+        self.changed.notify_one();
     }
 
 }

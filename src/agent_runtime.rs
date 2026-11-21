@@ -93,7 +93,7 @@ impl AgentRuntime {
         // A restored conversation is already on disk; only a fresh one dumps its opening turn.
         match initial_conversation {
             Some(restored) => conversation = restored,
-            None => conversation_utils::send_turn(&turn_tx, &agent_name, &node_id, &conversation[0]).await,
+            None => conversation_utils::send_turn(&turn_tx, &agent_name, &node_id, &conversation[0], &[]).await,
         }
 
         let ctx = ToolCallContext {
@@ -164,7 +164,7 @@ impl AgentRuntime {
                 raw: response.raw,
                 tool_results,
             });
-            conversation_utils::send_turn(&turn_tx, &agent_name, &node_id, conversation.last().unwrap()).await;
+            conversation_utils::send_turn(&turn_tx, &agent_name, &node_id, conversation.last().unwrap(), &response.tool_calls).await;
 
             if saw_completion {
                 return RunResult {
