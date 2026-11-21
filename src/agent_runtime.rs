@@ -2,6 +2,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::mpsc;
+use crate::conversation_utils::{self, DumpMsg};
 use crate::tool_execution_handler::ToolExecutionHandler;
 use crate::model_client::{ModelCallError, SharedModelClient, ModelConfig};
 
@@ -81,10 +83,18 @@ impl AgentRuntime {
         node_id: String,
         iteration_cap: u32,
         project_root: std::path::PathBuf,
+        turn_tx: mpsc::Sender<DumpMsg>,
+        initial_conversation: Option<Vec<Turn>>,
     ) -> RunResult {
         let mut conversation: Vec<Turn> = vec![Turn::User {
             content: task_prompt,
         }];
+
+        // A restored conversation is already on disk; only a fresh one dumps its opening turn.
+        match initial_conversation {
+            Some(restored) => conversation = restored,
+            None => conversation_utils::send_turn(&turn_tx, &agent_name, &node_id, &conversation[0]).await,
+        }
 
         let ctx = ToolCallContext {
             agent_role: agent_name.clone(),
@@ -154,6 +164,7 @@ impl AgentRuntime {
                 raw: response.raw,
                 tool_results,
             });
+            conversation_utils::send_turn(&turn_tx, &agent_name, &node_id, conversation.last().unwrap()).await;
 
             if saw_completion {
                 return RunResult {

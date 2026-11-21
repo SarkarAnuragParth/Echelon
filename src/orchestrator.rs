@@ -4,9 +4,11 @@ use std::sync::LazyLock;
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 use tokio::task::JoinSet;
+use tokio::sync::mpsc;
 use regex::Regex;
 
 use crate::agent_runtime::{AgentRuntime};
+use crate::conversation_utils::{self, DumpMsg};
 use crate::model_client::{ModelConfig, ModelClient, SharedModelClient};
 use crate::providers::MockModelClient;
 use crate::tools::graph::{Graph, State};
@@ -35,6 +37,7 @@ async fn execute_module(module_path: &str, project_path: &Path, model_client: Ar
     let mut set =JoinSet::new();
     let graph_clone = Arc::clone(&graph);
     let tool_execution_handler = Arc::new(ToolExecutionHandler::new(project_path, graph_clone));
+    let (dump_tx, dump_handle) = conversation_utils::spawn(project_path.to_path_buf());
     loop {
         while set.len() < CONCURRENY_LIMIT {
             
@@ -62,7 +65,8 @@ async fn execute_module(module_path: &str, project_path: &Path, model_client: Ar
                 
                 let handler = Arc::clone(&tool_execution_handler);
                 let model_client_clone = Arc::clone(&model_client);
-                set.spawn(execute_node_or_wait(node.clone(), handler, graph_clone,model_client_clone, project_path.to_path_buf()));
+                let dump_tx_clone = dump_tx.clone();
+                set.spawn(execute_node_or_wait(node.clone(), handler, graph_clone,model_client_clone, project_path.to_path_buf(), dump_tx_clone));
                 println!("{node} has been spawned");
             }
             else {
@@ -76,23 +80,26 @@ async fn execute_module(module_path: &str, project_path: &Path, model_client: Ar
             None => break,
         }
     }
-
+    // Every node's sender is gone by now; dropping ours lets the writer finish what is queued.
+    drop(dump_tx);
+    let _ = dump_handle.await;
 }
 
-async fn execute_node_or_wait(node: String, handler: Arc<ToolExecutionHandler>, graph: Arc<Mutex<Graph>>,  model_client: Arc<dyn ModelClient>, project_path: PathBuf){
+async fn execute_node_or_wait(node: String, handler: Arc<ToolExecutionHandler>, graph: Arc<Mutex<Graph>>,  model_client: Arc<dyn ModelClient>, project_path: PathBuf, dump_tx: mpsc::Sender<DumpMsg>){
 
     let (agent_name, task_prompt, temperature)= {
     let lock = graph.lock().unwrap(); 
     let task = lock.nodes.get(&node).unwrap();
     (task.agent.clone(), Arc::clone(&task.task_prompt), task.temperature)
     };
+    let _ = dump_tx.send(DumpMsg::Attempt { agent: agent_name.clone(), node_id: node.clone(), attempt: 1 }).await;
     let content = resolve_task_prompt(task_prompt, &project_path);
     let agent: &AgentPrompt = agent_system_prompt(&agent_name).unwrap();
     let schema = handler.definitions();
     let system_prompt = agent.system_prompt;
     let model_config = ModelConfig { provider: String::from("local"), model: String::from("None"), temperature: Some(temperature), enable_thinking: Some(true) } ;
 
-    AgentRuntime::run(system_prompt, schema, content, agent_name, model_config, model_client, handler, node, 20, project_path).await;
+    AgentRuntime::run(system_prompt, schema, content, agent_name, model_config, model_client, handler, node, 20, project_path, dump_tx, None).await;
 
 }
 
