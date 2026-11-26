@@ -3,7 +3,9 @@ use std::sync::Arc;
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::agent_runtime::{ToolCall, ToolDefinition, Turn};
+use crate::tools::ToolDefinition;
+use crate::tool_execution_handler::ToolCall;
+use crate::agent_runtime::Turn;
 
 #[derive(Debug, Clone)]
 pub struct ModelConfig {

@@ -2,11 +2,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{definition, parse_args, require_non_empty, ToolGroup};
-use crate::agent_runtime::{ToolCallContext, ToolDefinition};
+use crate::tools::ToolDefinition;
+use crate::tool_execution_handler::ToolCallContext;
 use crate::cli::CliUserInteraction;
 use crate::search_provider::TavilySearchProvider;
 
-// Implemented by the CLI layer; waits until the user answers.
+
 #[async_trait::async_trait]
 pub trait UserInteraction: Send + Sync {
     async fn ask(&self, question: String, recommendation: String) -> String;
@@ -71,7 +72,7 @@ impl ToolGroup for ExternalTools {
             definition(
                 "ask_user",
                 concat!(
-                    "Surface a blocking question to the user during the foreground/attached phase. ",
+                    "Surface a blocking question to the user",
                     "Only use this when an ambiguity would materially change architecture or scope — for everything else, make a reasonable assumption and document it. ",
                     "Always provide your best judgment as the recommendation; the user confirms or overrides. ",
                     "Never ask a bare question without a recommendation. ",

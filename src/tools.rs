@@ -1,7 +1,7 @@
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-
-use crate::agent_runtime::{ToolCallContext, ToolDefinition};
+use serde::{Deserialize, Serialize};
+use crate::tool_execution_handler::{ToolCallContext};
 
 pub mod external;
 pub mod files;
@@ -9,6 +9,13 @@ pub mod git;
 pub mod graph;
 pub mod process;
 pub mod skills;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+}
 
 // A group of tools that act on the same thing and share one collaborator. A
 // tool's definition lives beside its implementation so the two cannot drift.

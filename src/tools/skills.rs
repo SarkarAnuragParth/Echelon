@@ -4,15 +4,14 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{definition, parse_args, ToolGroup};
-use crate::agent_runtime::{ToolCallContext, ToolDefinition};
+use crate::tools::ToolDefinition;
+use crate::tool_execution_handler::ToolCallContext;
 
 #[derive(Deserialize)]
 struct LoadSkillArgs {
     name: String,
 }
 
-// The skill library on disk. request_skill lives with the graph tools, since
-// it enqueues a node rather than reading anything.
 pub struct SkillTools {
     skills_dir: PathBuf,
 }
@@ -25,7 +24,6 @@ impl SkillTools {
     async fn load_skill(&self, args: &Value) -> Result<String, String> {
         let args: LoadSkillArgs = parse_args("load_skill", args)?;
 
-        // The name becomes a path segment, so it must be a plain identifier.
         if args.name.is_empty() || args.name.contains(['/', '\\']) || args.name.contains("..") {
             return Err(format!("ERROR: invalid skill name '{}'", args.name));
         }

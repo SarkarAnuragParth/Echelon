@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -8,14 +9,18 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
 use super::{definition, git, parse_args, require_non_empty, ToolGroup};
-use crate::agent_runtime::{ToolCallContext, ToolDefinition};
+use crate::tools::ToolDefinition;
+use crate::tool_execution_handler::ToolCallContext;
+use crate::state_store::write_atomic;
 
 const TERMINOLOGY_FILE: &str = ".echelon/terminology.md";
 
 // Dependency and build folders that would flood the tree. Hidden folders are skipped too.
 const SKIPPED_DIRS: &[&str] = &["node_modules", "target", "__pycache__", "dist", "build", "venv"];
 const MAX_TREE_ENTRIES: usize = 1000;
+const LOST_PURPOSE: &str = "Manifest was lost due to interruption; information about its purpose is not available.";
 
+ 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ManifestEntry {
     purpose: String,
@@ -50,7 +55,6 @@ struct TermArgs {
     definition: String,
 }
 
-// Workspace files, all guarded by one manifest of purposes and versions.
 pub struct FileTools {
     project_root: PathBuf,
     manifest_path: PathBuf,
@@ -60,10 +64,12 @@ pub struct FileTools {
 impl FileTools {
     pub fn load(project_root: PathBuf) -> Self {
         let manifest_path = project_root.join(".echelon").join("manifest.json");
-        let manifest = std::fs::read_to_string(&manifest_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let manifest = match std::fs::read_to_string(&manifest_path) {
+            Ok(text) => serde_json::from_str(&text)
+                .unwrap_or_else(|e| rebuild_manifest(&project_root, &manifest_path, &e.to_string())),
+            Err(e) if e.kind() == ErrorKind::NotFound => HashMap::new(),
+            Err(e) => panic!("could not read '{}': {e}", manifest_path.display()),
+        };
 
         Self {
             project_root,
@@ -82,13 +88,12 @@ impl FileTools {
         Ok(joined)
     }
 
-    async fn persist_manifest(&self, manifest: &HashMap<String, ManifestEntry>) {
-        if let Some(parent) = self.manifest_path.parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
-        }
-        if let Ok(serialized) = serde_json::to_string_pretty(manifest) {
-            let _ = tokio::fs::write(&self.manifest_path, serialized).await;
-        }
+    async fn persist_manifest(&self, manifest: &HashMap<String, ManifestEntry>) -> Result<(), String> {
+        let (path, manifest) = (self.manifest_path.clone(), manifest.clone());
+        tokio::task::spawn_blocking(move || write_atomic(&path, &manifest))
+            .await
+            .map_err(|e| format!("ERROR: saving the manifest panicked: {e}"))?
+            .map_err(|e| format!("ERROR: could not save the manifest: {e}"))
     }
 
     async fn read(&self, args: &Value) -> Result<String, String> {
@@ -166,7 +171,7 @@ impl FileTools {
             args.file_path.clone(),
             ManifestEntry { purpose, version: new_version },
         );
-        self.persist_manifest(&manifest).await;
+        self.persist_manifest(&manifest).await.map_err(|e| format!("{e} ('{}' itself was written)", args.file_path))?;
 
         Ok(json!({ "written": args.file_path, "version": new_version }).to_string())
     }
@@ -203,7 +208,7 @@ impl FileTools {
             args.file_path.clone(),
             ManifestEntry { purpose: args.file_purpose, version: 1 },
         );
-        self.persist_manifest(&manifest).await;
+        self.persist_manifest(&manifest).await.map_err(|e| format!("{e} ('{}' itself was created)", args.file_path))?;
 
         Ok(json!({ "created": args.file_path, "version": 1 }).to_string())
     }
@@ -247,7 +252,7 @@ impl FileTools {
                 version: 0,
             });
         entry.version += 1;
-        self.persist_manifest(&manifest).await;
+        self.persist_manifest(&manifest).await.map_err(|e| format!("{e} ({TERMINOLOGY_FILE} itself was updated)"))?;
 
         Ok(format!("{action}: '{term}' in {TERMINOLOGY_FILE}"))
     }
@@ -283,6 +288,40 @@ struct Tree {
     truncated: bool,
 }
 
+fn rebuild_manifest(project_root: &Path, manifest_path: &Path, reason: &str) -> HashMap<String, ManifestEntry> {
+    eprintln!("WARNING: '{}' is unreadable ({reason}); rebuilding it with placeholder purposes", manifest_path.display());
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let backup = manifest_path.with_file_name(format!("manifest.json.corrupt-{secs}"));
+    let mut manifest = HashMap::new();
+    collect_files(project_root, "", &mut manifest);
+    match std::fs::rename(manifest_path, &backup) {
+        Ok(()) => {
+            if let Err(e) = write_atomic(manifest_path, &manifest) {
+                eprintln!("WARNING: could not save the rebuilt manifest: {e}");
+            }
+        }
+        Err(e) => eprintln!("WARNING: could not keep '{}' ({e}); the rebuilt manifest is not saved", manifest_path.display()),
+    }
+    manifest
+}
+
+fn collect_files(dir: &Path, rel: &str, out: &mut HashMap<String, ManifestEntry>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(file_type) = entry.file_type() else { continue };
+        let path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+
+        if file_type.is_dir() {
+            if !name.starts_with('.') && !SKIPPED_DIRS.contains(&name.as_str()) {
+                collect_files(&entry.path(), &path, out);
+            }
+        } else if out.len() < MAX_TREE_ENTRIES {
+            out.insert(path, ManifestEntry { purpose: LOST_PURPOSE.to_string(), version: 0 });
+        }
+    }
+}
+
 fn render_tree(root: &Path, purposes: &HashMap<String, String>) -> String {
     let mut tree = Tree { lines: Vec::new(), truncated: false };
     walk(root, "", 0, purposes, &mut tree);
@@ -296,7 +335,6 @@ fn render_tree(root: &Path, purposes: &HashMap<String, String>) -> String {
     tree.lines.join("\n")
 }
 
-// Symlinks are listed, never followed: file_type() does not resolve them.
 fn walk(dir: &Path, rel: &str, depth: usize, purposes: &HashMap<String, String>, tree: &mut Tree) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
 

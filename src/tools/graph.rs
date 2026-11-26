@@ -6,7 +6,8 @@ use tokio::sync::Notify;
 use serde_json::{json, Value};
 
 use super::{definition, parse_args, require_non_empty, ToolGroup};
-use crate::agent_runtime::{ToolCallContext, ToolDefinition};
+use crate::tools::ToolDefinition;
+use crate::tool_execution_handler::ToolCallContext;
 use crate::prompts::Task;
 
 const EXCHANGE_NODE_TEMPLATE: &str = include_str!("../../prompts/prompt_templates/exchange_node.md");
@@ -15,6 +16,7 @@ const EXCHANGE_NODE_TEMPLATE: &str = include_str!("../../prompts/prompt_template
 pub enum State {
     Waiting,
     Executing,
+    Interrupted,
     Completed(String),
 }
 
@@ -112,7 +114,7 @@ impl Graph{
 
         for state in total {
             match *state {
-                State::Waiting => return State::Waiting, // Short-circuit immediately
+                State::Waiting | State::Interrupted => return State::Waiting, // Short-circuit immediately
                 State::Executing => has_executing = true,
                 State::Completed(_) => {}
             }
@@ -183,7 +185,7 @@ impl Graph{
         task_prompt: task_prompt, temperature: 0.1};
         self.nodes.insert(node_id.clone(), task);
         self.ord_nodes.push(node_id);
-        self.changed.notify_one();
+        self.changed.notify_one();  
     }
 
 }

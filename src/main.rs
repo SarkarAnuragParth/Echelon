@@ -30,11 +30,12 @@ async fn main() {
         },
         // start always ensures scaffolding itself — a first-time user who
         // goes straight to `echelon start` never needs to have run init.
-        // Idempotent, so this is a no-op on an already-scaffolded project.
         "start" => {
-            if let Err(e) = scaffold::ensure(&root).await {
-                eprintln!("{e}");
-                std::process::exit(1);
+            if !root.join(".echelon/state/state.json").exists() {
+                if let Err(e) = scaffold::ensure(&root).await {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
             }
             
             println!("Project ready at {}.", root.display());

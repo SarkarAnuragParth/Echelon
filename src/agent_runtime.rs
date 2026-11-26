@@ -1,40 +1,11 @@
 use std::sync::Arc;
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use crate::conversation_utils::{self, DumpMsg};
-use crate::tool_execution_handler::ToolExecutionHandler;
+use crate::tool_execution_handler::{ToolExecutionHandler, ToolCallContext, ToolResult};
 use crate::model_client::{ModelCallError, SharedModelClient, ModelConfig};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolDefinition {
-    pub name: String,
-    pub description: String,
-    pub input_schema: Value,
-}
-
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolCall {
-    pub id: String,
-    pub name: String,
-    pub arguments: Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolResult {
-    pub tool_call_id: String,
-    pub output: String,
-    pub is_error: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct ToolCallContext {
-    pub agent_role: String,
-    pub node_id: String,
-    pub project_root: std::path::PathBuf
-}
+use crate::tools::ToolDefinition;
 
 
 #[derive(Debug, Clone)]
@@ -43,8 +14,7 @@ pub enum RunOutcome {
     Failed(FailureReason),
 }
 
-// The conversation comes back on every exit path, failures included, so the
-// caller can persist it.
+
 pub struct RunResult {
     pub outcome: RunOutcome,
     pub(crate) conversation: Vec<Turn>,
@@ -53,10 +23,7 @@ pub struct RunResult {
 #[derive(Debug, Clone)]
 pub enum FailureReason {
     ModelError(String),
-    // Sole backstop for both an unproductive loop and a genuinely stuck
-    // agent — no separate stuck-detection exists.
     IterationCapExceeded,
-    // Reasoning cut off mid-generation, no text or tool call produced.
     EmptyTurn,
     Crashed(String),
 }
@@ -64,8 +31,6 @@ pub enum FailureReason {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Turn{
     User { content: Arc<str>},
-    // raw is the provider response verbatim, reasoning included — never strip it.
-    // tool_results are in call order, one per tool call inside raw.
     Assistant { raw: Value, tool_results: Vec<ToolResult> },
 }
 
@@ -90,7 +55,6 @@ impl AgentRuntime {
             content: task_prompt,
         }];
 
-        // A restored conversation is already on disk; only a fresh one dumps its opening turn.
         match initial_conversation {
             Some(restored) => conversation = restored,
             None => conversation_utils::send_turn(&turn_tx, &agent_name, &node_id, &conversation[0], &[]).await,

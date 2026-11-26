@@ -4,7 +4,10 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-use crate::agent_runtime::{ToolCall, ToolDefinition, Turn};
+use crate::tools::ToolDefinition;
+use crate::tool_execution_handler::ToolCall;
+use crate::agent_runtime::Turn;
+
 use crate::model_client::{ModelClient, ModelConfig, ModelResponse, ModelCallError};
 // come from the module you pasted.
 

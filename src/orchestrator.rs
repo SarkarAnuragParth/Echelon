@@ -32,9 +32,23 @@ pub async fn start(provider: Option<&str>, project_path: PathBuf){
 
 
 async fn execute_module(module_path: &str, project_path: &Path, model_client: Arc<dyn ModelClient>) {
-    let module = load_module(project_path.join(module_path)).unwrap();
-    let module_id = module.id.clone();
-    let graph = Arc::new(std::sync::Mutex::new(create_graph_from_module(module)));
+    let (graph, module_id) = match state_store::load(&project_path.join(".echelon/state/state.json")).unwrap() {
+        Some(state) => {
+            if !state.modules.completed.is_empty() {
+                println!("Every module has already completed.");
+                return;
+            }
+            let module_id = state.modules.current.clone().expect("state.json has no current module");
+            println!("Resuming {module_id} from the saved state.");
+            (graph_from_state(state.graph), module_id)
+        }
+        None => {
+            let module = load_module(project_path.join(module_path)).unwrap();
+            let module_id = module.id.clone();
+            (create_graph_from_module(module), module_id)
+        }
+    };
+    let graph = Arc::new(std::sync::Mutex::new(graph));
     //let top_ord_nodes = graph.lock().await.ord_nodes.clone();
     let mut set =JoinSet::new();
     let graph_clone = Arc::clone(&graph);
@@ -63,13 +77,14 @@ async fn execute_module(module_path: &str, project_path: &Path, model_client: Ar
                     parents_state = graph.lock().unwrap().check_dependencies_state(&node);
                 }
 
+                let interrupted = matches!(graph.lock().unwrap().node_state.get(&node), Some(State::Interrupted));
                 graph.lock().unwrap().set_state(&node, State::Executing);                
                 let graph_clone = Arc::clone(&graph);
                 
                 let handler = Arc::clone(&tool_execution_handler);
                 let model_client_clone = Arc::clone(&model_client);
                 let dump_tx_clone = dump_tx.clone();
-                set.spawn(execute_node_or_wait(node.clone(), handler, graph_clone,model_client_clone, project_path.to_path_buf(), dump_tx_clone));
+                set.spawn(execute_node_or_wait(node.clone(), handler, graph_clone,model_client_clone, project_path.to_path_buf(), dump_tx_clone, interrupted));
                 println!("{node} has been spawned");
             }
             else {
@@ -83,28 +98,38 @@ async fn execute_module(module_path: &str, project_path: &Path, model_client: Ar
             None => break,
         }
     }
-    // Every node's sender is gone by now; dropping ours lets the writer finish what is queued.
     drop(dump_tx);
     let _ = dump_handle.await;
     snapshots.finish().await;
 }
 
-async fn execute_node_or_wait(node: String, handler: Arc<ToolExecutionHandler>, graph: Arc<Mutex<Graph>>,  model_client: Arc<dyn ModelClient>, project_path: PathBuf, dump_tx: mpsc::Sender<DumpMsg>){
+async fn execute_node_or_wait(node: String, handler: Arc<ToolExecutionHandler>, graph: Arc<Mutex<Graph>>,  model_client: Arc<dyn ModelClient>, project_path: PathBuf, dump_tx: mpsc::Sender<DumpMsg>, interrupted: bool){
 
     let (agent_name, task_prompt, temperature)= {
     let lock = graph.lock().unwrap(); 
     let task = lock.nodes.get(&node).unwrap();
     (task.agent.clone(), Arc::clone(&task.task_prompt), task.temperature)
     };
-    // attempt stays 1 until retries add an attempt counter to the graph state.
-    let _ = dump_tx.send(DumpMsg::Attempt { agent: agent_name.clone(), node_id: node.clone(), attempt: 1 }).await;
     let content = resolve_task_prompt(task_prompt, &project_path);
     let agent: &AgentPrompt = agent_system_prompt(&agent_name).unwrap();
     let schema = handler.definitions();
     let system_prompt = agent.system_prompt;
     let model_config = ModelConfig { provider: String::from("local"), model: String::from("None"), temperature: Some(temperature), enable_thinking: Some(true) } ;
 
-    AgentRuntime::run(system_prompt, schema, content, agent_name, model_config, model_client, handler, node, 20, project_path, dump_tx, None).await;
+    let (content, restored) = if interrupted {
+        let path = conversation_utils::dump_path(&project_path, &agent_name, &node);
+        conversation_utils::resume(&path, content)
+    } else {
+        (content, None)
+    };
+    match &restored {
+        Some(turns) => conversation_utils::send_turn(&dump_tx, &agent_name, &node, turns.last().unwrap(), &[]).await,
+        None => {
+            let _ = dump_tx.send(DumpMsg::Attempt { agent: agent_name.clone(), node_id: node.clone(), attempt: 1 }).await;
+        }
+    }
+
+    AgentRuntime::run(system_prompt, schema, content, agent_name, model_config, model_client, handler, node, 20, project_path, dump_tx, restored).await;
 
 }
 
@@ -127,6 +152,16 @@ fn get_model_client(provider: Option<&str>) -> SharedModelClient {
     }
 }
 
+
+fn graph_from_state(mut g: Graph) -> Graph {
+    for state in g.node_state.values_mut() {
+        if *state == State::Executing {
+            *state = State::Interrupted;
+        }
+    }
+    g.topological_sort();
+    g
+}
 
 fn create_graph_from_module(module: Module) -> Graph{
     // ord_nodes = topologically_sort_nodes(&module.tasks);

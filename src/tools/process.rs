@@ -4,11 +4,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{definition, git, parse_args, ToolGroup};
-use crate::agent_runtime::{ToolCallContext, ToolDefinition};
+use crate::tools::ToolDefinition;
+use crate::tool_execution_handler::ToolCallContext;
 use crate::sandbox::NoSandbox;
 
-// Implemented by the sandbox. bash is the one tool with unbounded capability,
-// which is why it goes through the sandbox and commit does not.
+
 #[async_trait::async_trait]
 pub trait CommandExecutor: Send + Sync {
     async fn run(&self, command: &str, ctx: &ToolCallContext) -> String;
@@ -46,8 +46,6 @@ impl ProcessTools {
 
         let root = &self.project_root;
 
-        // Setting the identity makes author and committer the agent role, so
-        // blame attributes lines to roles and commit works with no git identity set.
         let name = format!("user.name={}", ctx.agent_role);
         let email = format!("user.email={}@echelon.local", ctx.agent_role);
 
