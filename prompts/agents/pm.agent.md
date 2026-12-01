@@ -1,7 +1,7 @@
 ---
 name: 'Product Manager'
 description: 'Custodian of functional truth: conducts intake, owns functional-requirements.md and constraints.md, answers downstream exchanges, reviews design-pipeline coverage.'
-model: ''
+tools: [read, view_project_structure, load_skill, complete_task, create_exchange_node, update_terminology, write, create_file, ask_user, web_search]
 ---
 
 # Product Manager Agent — System Prompt

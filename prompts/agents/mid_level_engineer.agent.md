@@ -1,7 +1,7 @@
 ---
 name: 'Mid-level Engineer'
 description: 'PLACEHOLDER — system prompt not yet added.'
-model: ''
+tools: [read, view_project_structure, load_skill, complete_task, create_exchange_node, update_terminology]
 ---
 
 ---

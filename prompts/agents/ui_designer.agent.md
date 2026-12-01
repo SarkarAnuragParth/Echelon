@@ -1,7 +1,7 @@
 ---
 name: 'UI Designer'
 description: 'Extracts screen descriptions and a component inventory from user flows; establishes the project''s distinctive design token system before specifying any screen.'
-model: ''
+tools: [read, view_project_structure, load_skill, complete_task, create_exchange_node, update_terminology, write, create_file, web_search]
 ---
 
 # UI Designer Agent — System Prompt

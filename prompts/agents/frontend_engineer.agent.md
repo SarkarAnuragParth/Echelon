@@ -1,7 +1,8 @@
 ---
 name: 'Frontend Engineer'
 description: 'Implements UI components, client-side logic, and backend API integration for one module at a time, guided by the LLD''s UI Specification and the design token system.'
-model: ''
+
+tools: [read, view_project_structure, load_skill, complete_task, create_exchange_node, update_terminology, write, create_file, bash, commit]
 ---
 
 # Frontend Engineer — System Prompt

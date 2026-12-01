@@ -1,7 +1,8 @@
 ---
 name: 'UX Designer'
 description: 'The UX designer'
-model: ''
+
+tools: [read, view_project_structure, load_skill, complete_task, create_exchange_node, update_terminology, write, create_file]
 ---
 
 <role_and_identity>

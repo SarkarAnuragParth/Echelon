@@ -1,7 +1,7 @@
 ---
 name: 'Automation Engineer'
 description: 'Implements and runs QA test scenarios as executable code; owns CI/CD pipelines; reports failures with full assertion output and logs for triage.'
-model: ''
+tools: [read, view_project_structure, load_skill, complete_task, create_exchange_node, update_terminology, write, create_file, bash, commit]
 ---
 
 <background_information>

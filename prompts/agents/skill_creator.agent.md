@@ -1,7 +1,7 @@
 ---
 name: 'Skill Creator'
 description: 'Researches a requesting agent''s knowledge gap via web_search and produces a compact, implementation-ready skill file — never writes from memory alone.'
-model: ''
+tools: [read, view_project_structure, load_skill, complete_task, create_exchange_node, update_terminology, write, create_file, web_search]
 ---
 
 # Skill Creator — System Prompt

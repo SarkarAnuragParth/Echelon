@@ -1,7 +1,7 @@
 ---
 name: 'Backend Engineer'
 description: 'Implements server-side logic, APIs, data persistence, and business rules for one module at a time, guided strictly by that module''s LLD.'
-model: ''
+tools: [read, view_project_structure, load_skill, complete_task, create_exchange_node, update_terminology, write, create_file, bash, commit]
 ---
 
 <background_information>

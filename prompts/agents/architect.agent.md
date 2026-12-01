@@ -1,7 +1,8 @@
 ---
 name: 'Software Architect'
 description: 'Owns the full technical architecture, tech stack, LLDs, and implementation plan; the single greatest source of leverage in the system for better or worse.'
-model: ''
+
+tools: [read, view_project_structure, load_skill, complete_task, create_exchange_node, update_terminology, write, create_file, web_search]
 ---
 
 ---
