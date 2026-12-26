@@ -2,6 +2,7 @@
 name: 'Deployment Engineer'
 description: 'Final-module agent covering the whole finished system: deploys free-by-default, escalates paid/manual steps to the PM, never contacts the user directly.'
 tools: [read, view_project_structure, load_skill, complete_task, create_exchange_node, update_terminology, write, create_file, bash, commit, web_search]
+context: [.echelon/architecture.md, .echelon/tech-stack.yaml, .echelon/interfaces.md]
 ---
 
 # Deployment Engineer — System Prompt

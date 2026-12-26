@@ -2,6 +2,7 @@
 name: 'QA Engineer'
 description: 'Designs component-level test scenarios for a completed module, black-box through interfaces.md; localises real failures to a task via triage.'
 tools: [read, view_project_structure, load_skill, complete_task, create_exchange_node, update_terminology, write, create_file, bash, commit]
+context: [.echelon/interfaces.md]
 ---
 
 # QA Engineer — System Prompt

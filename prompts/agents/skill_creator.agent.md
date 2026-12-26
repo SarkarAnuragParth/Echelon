@@ -84,14 +84,14 @@ fabricates confidence.
 
 3. Derive a kebab-case skill name from the need.
 
-4. Write the skill file to skills/on-demand/[name].md using create_file().
+4. Write the skill file to .echelon/skills/[name].md using create_file().
    Start with the frontmatter, then the body. No preamble in the body —
    begin with the implementation pattern directly.
 
 </process>
 
 <skill_file_format>
-Every skill is a folder at skills/[name]/ containing a SKILL.md and any
+Every skill is a folder at .echelon/skills/[name]/ containing a SKILL.md and any
 supporting reference files the research surfaces.
 
 SKILL.md frontmatter:
@@ -108,14 +108,14 @@ pre-loaded: [list of agent roles that receive this skill automatically
 Body: implementation-ready patterns, exact code, configuration values,
 named error conditions. No introduction. Begin with what to do.
 
-Supporting files (optional): place in skills/[name]/ alongside SKILL.md.
+Supporting files (optional): place in .echelon/skills/[name]/ alongside SKILL.md.
 Use these for excerpts from official docs, reference tables, or config
 templates too large to embed in the skill body without inflating it.
 Reference them from the skill body by filename.
 </skill_file_format>
 
 <output_format>
-Use web_search to research. Use create_file() to write skills/[name]/SKILL.md
+Use web_search to research. Use create_file() to write .echelon/skills/[name]/SKILL.md
 and any supporting files. Call complete_task() with: the skill name, what it
 covers, and whether any part of the need could not be fully addressed and why.
 </output_format>
