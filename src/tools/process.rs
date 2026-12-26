@@ -66,8 +66,8 @@ impl ToolGroup for ProcessTools {
                 concat!(
                     "Execute a shell command in the project sandbox. ",
                     "Use for running tests, installing dependencies, linting, build commands, security scanners, and any other shell operation your task requires. ",
-                    "Returns stdout, stderr, and exit code. A non-zero exit code indicates failure — read the error output and fix before proceeding. ",
-                    "Commands are executed from the project root. Timeout: 120 seconds.",
+                    "Returns stdout, stderr, and exit code. A non-zero exit code indicates failure.",
+                    "Commands are executed from the project root by default, you dont need to change directories yourself. Timeout: 240 seconds.",
                 ),
                 json!({
                     "type": "object",
