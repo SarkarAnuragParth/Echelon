@@ -7,3 +7,4 @@ build/
 .echelon/conversations/
 .echelon/state/
 venv/
+.echelon/user_docs/*
