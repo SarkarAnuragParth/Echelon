@@ -1,0 +1,63 @@
+id: ingestion-module
+lld: ""
+depends_on_modules: [bootstrap-module]
+tasks:
+  ingest_backend_engineer:
+    agent: backend_engineer
+    story_points: 2
+    depends_on: []
+    extra_tools: [request_skill]
+    task_prompt: &ingestion_prompt |
+      The low-level design of every module is included below, and the project's interfaces are attached after this message. This is your only opportunity to review the whole implementation plan from your role's point of view before coding begins.
+
+      ## Low-level designs
+
+      {{.echelon/lld/}}
+
+      ---
+
+      Your task in this turn is to read everything above, together with the attached interfaces, and report through tools only. Do not write code. Do not create or modify any file. Do not commit. Do not ask to create any addional file.
+
+      ### Skill gaps
+
+      A skill gap is a part of the design that needs knowledge, a framework pattern or a library-specific technique you do not have enough grounding in to implement correctly without guidance. It is not about difficulty. It is about missing specific context: how to verify a Stripe webhook signature, how to implement cursor-based pagination in this ORM, how to structure a React Query cache invalidation for this API shape.
+
+      Before flagging a gap, check the design: the pattern may already be specified there. Flag only what the design genuinely does not answer.
+
+      For each gap, call request_skill with a precise description of what is missing and which module or interface needs it.
+
+      ### Unclear or contradictory design
+
+      Flag a part of the design if it genuinely caused ambiguity, and can cause problems in implementation.Before flagging, check whether the rest of the design resolves it, and whether it actually needs to be flagged.
+
+      Opening an exchange ends your task immediately, so do it last and only once. Put every point in a single create_exchange_node call addressed to the architect: where the problem is, what exactly is unclear, and what you need decided.
+
+      ---
+
+      Do not raise a request or an exchange for anything your system prompt, the design, or general professional knowledge already covers. Flag only genuine gaps, not uncertainty, preference or things that are merely challenging.
+
+      Finish with complete_task: how many skill requests you raised and for what, and whether you opened an exchange. If you flagged nothing, say so explicitly.
+  ingest_frontend_engineer:
+    agent: frontend_engineer
+    story_points: 2
+    depends_on: []
+    extra_tools: [request_skill]
+    task_prompt: *ingestion_prompt
+  ingest_qa_engineer:
+    agent: qa_engineer
+    story_points: 2
+    depends_on: []
+    extra_tools: [request_skill]
+    task_prompt: *ingestion_prompt
+  ingest_automation_engineer:
+    agent: automation_engineer
+    story_points: 2
+    depends_on: []
+    extra_tools: [request_skill]
+    task_prompt: *ingestion_prompt
+  ingest_deployment_engineer:
+    agent: deployment_engineer
+    story_points: 2
+    depends_on: []
+    extra_tools: [request_skill]
+    task_prompt: *ingestion_prompt
