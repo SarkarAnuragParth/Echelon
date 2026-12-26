@@ -10,7 +10,7 @@ use tokio::sync::Mutex;
 
 use super::{definition, git, parse_args, require_non_empty, ToolGroup};
 use crate::tools::ToolDefinition;
-use crate::tool_execution_handler::ToolCallContext;
+use crate::tool_execution_handler::{Attachment, ToolCallContext};
 use crate::state_store::write_atomic;
 
 const TERMINOLOGY_FILE: &str = ".echelon/terminology.md";
@@ -18,6 +18,26 @@ const TERMINOLOGY_FILE: &str = ".echelon/terminology.md";
 // Dependency and build folders that would flood the tree. Hidden folders are skipped too.
 const SKIPPED_DIRS: &[&str] = &["node_modules", "target", "__pycache__", "dist", "build", "venv"];
 const MAX_TREE_ENTRIES: usize = 1000;
+const MAX_ATTACHMENT_BYTES: u64 = 5 * 1024 * 1024;
+const MEDIA_TYPES: &[(&str, &str)] = &[("png", "image/png"), ("jpg", "image/jpeg"), ("jpeg", "image/jpeg"), ("webp", "image/webp"), ("pdf", "application/pdf")];
+const MANIFEST_PREFIX: &str = ".echelon/manifest.json";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Hidden,
+    ReadOnly,
+}
+
+const PROTECTED: &[(&str, Access)] = &[
+    (".git", Access::Hidden),
+    (".echelon/state", Access::Hidden),
+    (".echelon/dumps", Access::Hidden),
+    (".echelon/tasks/bootstrap-module.yaml", Access::Hidden),
+    (".echelon/tasks/ingestion-module.yaml", Access::Hidden),
+    (".echelon/terminology.md", Access::Hidden),
+    (".echelon/user_spec.md", Access::ReadOnly),
+    (".echelon/user_docs", Access::ReadOnly),
+];
 const LOST_PURPOSE: &str = "Manifest was lost due to interruption; information about its purpose is not available.";
 
  
@@ -81,11 +101,16 @@ impl FileTools {
     // Lexical rather than canonicalize(): that needs the path to exist, so it
     // would skip the check for a create_file into a new nested folder.
     fn resolve_path(&self, file_path: &str) -> Result<PathBuf, String> {
-        let joined = self.project_root.join(file_path);
-        if !normalize_lexically(&joined).starts_with(normalize_lexically(&self.project_root)) {
-            return Err("ERROR: path resolves outside project root".to_string());
+        resolve_within(&self.project_root, file_path)
+    }
+
+    fn guard(&self, file_path: &str, write: bool) -> Result<PathBuf, String> {
+        let path = self.resolve_path(file_path)?;
+        match (access_of(&relative_to(&self.project_root, &path)), write) {
+            (Some(Access::Hidden), _) => Err(format!("ERROR: '{file_path}' is managed by Echelon and is not accessible to agents")),
+            (Some(Access::ReadOnly), true) => Err(format!("ERROR: '{file_path}' belongs to the user and cannot be modified by agents")),
+            _ => Ok(path),
         }
-        Ok(joined)
     }
 
     async fn persist_manifest(&self, manifest: &HashMap<String, ManifestEntry>) -> Result<(), String> {
@@ -98,11 +123,31 @@ impl FileTools {
 
     async fn read(&self, args: &Value) -> Result<String, String> {
         let args: ReadArgs = parse_args("read", args)?;
-        let path = self.resolve_path(&args.file_path)?;
+        let path = self.guard(&args.file_path, false)?;
 
-        let content = tokio::fs::read_to_string(&path)
-            .await
-            .map_err(|e| format!("ERROR: could not read '{}': {e}", args.file_path))?;
+        if let Some(mime) = media_type(&args.file_path) {
+            let size = tokio::fs::metadata(&path)
+                .await
+                .map_err(|e| format!("ERROR: could not read '{}': {e}", args.file_path))?
+                .len();
+            if size > MAX_ATTACHMENT_BYTES {
+                return Err(format!(
+                    "ERROR: '{}' is {} MB; files over {} MB cannot be attached. Ask the user for a smaller or compressed copy.",
+                    args.file_path,
+                    size.div_ceil(1024 * 1024),
+                    MAX_ATTACHMENT_BYTES / (1024 * 1024)
+                ));
+            }
+            return Ok(format!("Attached {} ({mime}, {} KB). Its contents are included with this result.", args.file_path, size.div_ceil(1024)));
+        }
+
+        let content = tokio::fs::read_to_string(&path).await.map_err(|e| {
+            if e.kind() == ErrorKind::InvalidData {
+                format!("ERROR: '{}' is a binary file that cannot be read as text. Only text files, PDFs and PNG, JPEG or WEBP images can be read.", args.file_path)
+            } else {
+                format!("ERROR: could not read '{}': {e}", args.file_path)
+            }
+        })?;
 
         let version = self
             .manifest
@@ -138,7 +183,7 @@ impl FileTools {
 
     async fn write(&self, args: &Value) -> Result<String, String> {
         let args: WriteArgs = parse_args("write", args)?;
-        let path = self.resolve_path(&args.file_path)?;
+        let path = self.guard(&args.file_path, true)?;
 
         if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
             return Err(format!(
@@ -178,7 +223,7 @@ impl FileTools {
 
     async fn create_file(&self, args: &Value) -> Result<String, String> {
         let args: CreateFileArgs = parse_args("create_file", args)?;
-        let path = self.resolve_path(&args.file_path)?;
+        let path = self.guard(&args.file_path, true)?;
 
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent)
@@ -344,8 +389,12 @@ fn walk(dir: &Path, rel: &str, depth: usize, purposes: &HashMap<String, String>,
         let name = entry.file_name().to_string_lossy().into_owned();
         let Ok(file_type) = entry.file_type() else { continue };
 
+        let child = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+        if access_of(&child) == Some(Access::Hidden) {
+            continue;
+        }
         if file_type.is_dir() {
-            if !name.starts_with('.') && !SKIPPED_DIRS.contains(&name.as_str()) {
+            if (!name.starts_with('.') || child == ".echelon") && !SKIPPED_DIRS.contains(&name.as_str()) {
                 dirs.push(name);
             }
         } else {
@@ -407,6 +456,37 @@ fn upsert_term(existing: &str, term: &str, definition: &str) -> (String, &'stati
     (out.join("\n"), "UPDATED")
 }
 
+fn media_type(file_path: &str) -> Option<&'static str> {
+    let extension = Path::new(file_path).extension()?.to_string_lossy().to_ascii_lowercase();
+    MEDIA_TYPES.iter().find(|(known, _)| *known == extension).map(|(_, mime)| *mime)
+}
+
+fn relative_to(root: &Path, path: &Path) -> String {
+    let (root, path) = (normalize_lexically(root), normalize_lexically(path));
+    path.strip_prefix(&root)
+        .map(|rel| rel.components().map(|part| part.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"))
+        .unwrap_or_default()
+}
+
+fn access_of(rel: &str) -> Option<Access> {
+    let rel = rel.to_ascii_lowercase();
+    if rel.starts_with(MANIFEST_PREFIX) {
+        return Some(Access::Hidden);
+    }
+    PROTECTED
+        .iter()
+        .find(|(rule, _)| rel == *rule || rel.strip_prefix(*rule).is_some_and(|rest| rest.starts_with('/')))
+        .map(|(_, access)| *access)
+}
+
+pub fn resolve_within(root: &Path, file_path: &str) -> Result<PathBuf, String> {
+    let joined = root.join(file_path);
+    if !normalize_lexically(&joined).starts_with(normalize_lexically(root)) {
+        return Err("ERROR: path resolves outside project root".to_string());
+    }
+    Ok(joined)
+}
+
 fn normalize_lexically(path: &Path) -> PathBuf {
     let mut result = PathBuf::new();
     for component in path.components() {
@@ -432,6 +512,7 @@ impl ToolGroup for FileTools {
                     "Always call read() before write(): write() requires the version returned here. ",
                     "With include_git_info it also returns `git`: the file's 5 most recent commits and how many lines each author currently owns (git blame; authors are agent roles). ",
                     "Use that to see who last worked on a file and why; it costs extra context, so leave it off otherwise. ",
+                    "PDFs and PNG, JPEG or WEBP images are attached to the result so you can see them; for those no content or version is returned, and files over 5 MB are refused. Other binary files cannot be read. ",
                     "Use view_project_structure() first if unsure whether a file exists.",
                 ),
                 json!({
@@ -514,7 +595,8 @@ impl ToolGroup for FileTools {
                 concat!(
                     "Return the project's file tree, read from disk, with each file annotated by its registered purpose where one exists. ",
                     "Use this to orient yourself at the start of a task, to find where a piece of logic lives, or to check whether a suitable file already exists before creating one. ",
-                    "Hidden folders (.git, .echelon) and common dependency or build folders (node_modules, target, and similar) are skipped, symlinks are listed but not followed, and a very large tree is cut off with a notice.",
+                    "Hidden folders (.git) and common dependency or build folders (node_modules, target, and similar) are skipped, symlinks are listed but not followed, and a very large tree is cut off with a notice. ",
+                    "The .echelon folder is listed, including user_docs where the user's supporting documents live, except Echelon's internal folders (state, dumps, tasks, manifest).",
                 ),
                 json!({ "type": "object", "properties": {}, "required": [] }),
             ),
@@ -542,6 +624,16 @@ impl ToolGroup for FileTools {
                 }),
             ),
         ]
+    }
+
+    fn attachments(&self, name: &str, args: &Value) -> Vec<Attachment> {
+        if name != "read" {
+            return Vec::new();
+        }
+        let Some(file_path) = args.get("file_path").and_then(Value::as_str) else { return Vec::new() };
+        media_type(file_path)
+            .map(|mime| vec![Attachment { path: file_path.to_string(), mime: mime.to_string() }])
+            .unwrap_or_default()
     }
 
     async fn call(&self, name: &str, args: &Value, _ctx: &ToolCallContext) -> Result<String, String> {
