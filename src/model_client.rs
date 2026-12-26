@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::Value;
 use thiserror::Error;
@@ -25,7 +26,11 @@ pub enum ModelCallError {
     #[error("provider returned an unparseable response: {0}")]
     MalformedResponse(String),
     #[error("rate limited by provider")]
-    RateLimited,
+    RateLimited { retry_after: Option<Duration> },
+    #[error("provider quota exhausted, resets in {retry_after:?}")]
+    QuotaExhausted { retry_after: Option<Duration> },
+    #[error("provider unavailable: {reason}")]
+    Unavailable { reason: String, retry_after: Option<Duration> },
 }
 
 pub struct ModelResponse {

@@ -6,6 +6,7 @@
 //! part of this implementation yet.
 
 use std::io::{self, BufRead, Write};
+use std::path::Path;
 use std::sync::Mutex;
 
 use crate::tools::external::UserInteraction;
@@ -20,6 +21,73 @@ pub struct CliUserInteraction;
 
 // Every instance reads from the same stdin stream, so the lock must be global.
 static PROMPT_LOCK: Mutex<()> = Mutex::new(());
+
+const SPEC_FILE: &str = ".echelon/user_spec.md";
+const DOCS_DIR: &str = ".echelon/user_docs";
+
+pub async fn await_user_inputs(project_root: &Path) -> Result<(), String> {
+    let root = project_root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let _prompt_guard = PROMPT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        wait_for_inputs(&root, &mut stdin.lock(), &mut stdout.lock())
+    })
+    .await
+    .map_err(|e| format!("ERROR: the terminal interaction task failed: {e}"))?
+    .map_err(|e| format!("ERROR: could not read your confirmation from the terminal: {e}"))
+}
+
+fn wait_for_inputs<R: BufRead, W: Write>(root: &Path, input: &mut R, output: &mut W) -> io::Result<()> {
+    let docs = root.join(DOCS_DIR);
+    writeln!(output, "\nBefore Echelon starts, give it your requirements (.echelon is a hidden folder: press Ctrl+H in your file manager to show it):")?;
+    writeln!(output, "  1. Write what you want built in {}", root.join(SPEC_FILE).display())?;
+    writeln!(output, "  2. Optionally copy supporting documents into {}", docs.display())?;
+    writeln!(output, "     (text, markdown, PDF, or PNG/JPEG/WEBP images up to 5 MB each; mention them in the spec)")?;
+    write!(output, "\nPress Enter when you are done: ")?;
+    output.flush()?;
+    read_line(input)?;
+
+    while !has_inputs(root) {
+        writeln!(output, "\nThe spec is still empty and {} has no files.", docs.display())?;
+        write!(output, "Type 'go' to start anyway, or add your material and press Enter to check again: ")?;
+        output.flush()?;
+        if read_line(input)?.trim().eq_ignore_ascii_case("go") {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn read_line<R: BufRead>(input: &mut R) -> io::Result<String> {
+    let mut line = String::new();
+    if input.read_line(&mut line)? == 0 {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "standard input closed before you confirmed"));
+    }
+    Ok(line)
+}
+
+fn has_inputs(root: &Path) -> bool {
+    let spec = std::fs::read_to_string(root.join(SPEC_FILE)).unwrap_or_default();
+    if !strip_comments(&spec).trim().is_empty() {
+        return true;
+    }
+    std::fs::read_dir(root.join(DOCS_DIR)).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+fn strip_comments(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        match rest[start..].find("-->") {
+            Some(end) => rest = &rest[start + end + 3..],
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}
 
 impl CliUserInteraction {
     /// Create a console interaction handler.

@@ -7,12 +7,13 @@ use include_dir::{include_dir, Dir};
 static TEMPLATE: Dir = include_dir!("$CARGO_MANIFEST_DIR/scaffold-template");
 
 // Created even if the template has no files in them (git and zip drop empty dirs).
-const DIRS: [&str; 6] = [
+const DIRS: [&str; 7] = [
     ".echelon",
     ".echelon/conversations",
     ".echelon/dumps",
     ".echelon/skills",
     ".echelon/state",
+    ".echelon/user_docs",
     "src",
 ];
 

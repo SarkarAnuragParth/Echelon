@@ -22,7 +22,11 @@ pub struct Task {
     pub depends_on: Vec<String>,
     pub task_prompt: std::sync::Arc<str>,
     #[serde(default)]
-    pub temperature: f32
+    pub temperature: f32,
+    #[serde(default)]
+    pub literal: bool,
+    #[serde(default)]
+    pub extra_tools: Vec<String>,
 }
 
 pub fn load_module(path: std::path::PathBuf) -> Result<Module, Box<dyn std::error::Error>> {
@@ -40,6 +44,12 @@ pub struct AgentFrontmatter {
     pub description: String,
     #[serde(default)]
     pub model: String,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub context: Vec<String>,
 }
 
 pub struct AgentPrompt {
@@ -89,6 +99,10 @@ fn parse_agent_file(content: &'static str, path: &std::path::Path) -> AgentPromp
 
 pub fn agent_system_prompt(role: &str) -> Option<&'static AgentPrompt> {
     agent_prompts().get(role)
+}
+
+pub fn agent_tools() -> impl Iterator<Item = (&'static str, &'static [String])> {
+    agent_prompts().iter().map(|(role, prompt)| (role.as_str(), prompt.frontmatter.tools.as_slice()))
 }
 
 #[cfg(test)]

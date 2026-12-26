@@ -1,96 +1,171 @@
+use std::collections::VecDeque;
 use std::path::{Path,PathBuf};
-use std::time::Duration;
 use std::sync::LazyLock;
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex};
-use tokio::task::JoinSet;
-use tokio::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::sync::{mpsc, Semaphore};
 use regex::Regex;
 
-use crate::agent_runtime::{AgentRuntime};
+use crate::agent_runtime::{AgentRuntime, FailureReason, RunOutcome};
+use crate::context;
+use crate::tools::files::resolve_within;
+use crate::events::{self, Event};
 use crate::conversation_utils::{self, DumpMsg};
-use crate::model_client::{ModelConfig, ModelClient, SharedModelClient};
-use crate::providers::MockModelClient;
+use crate::model_client::{ModelConfig, SharedModelClient};
+use crate::providers::{get_model_setup, ModelSetup};
+use crate::plan;
 use crate::state_store;
 use crate::tools::graph::{Graph, State};
-use crate::prompts::{Module, load_module, AgentPrompt, agent_system_prompt};
+use crate::prompts::{Module, AgentPrompt, agent_system_prompt};
 use crate::tool_execution_handler::{ToolExecutionHandler};
 
 
 static PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\{(\{.*?\})\}").unwrap()
+    Regex::new(r"\{\{(.*?)\}\}").unwrap()
 });
 
-const CONCURRENY_LIMIT: usize = 5; //Wil be fetched using env variable later
+const PARENT_POLL: Duration = Duration::from_millis(500);
+
+const STATE_FILE: &str = ".echelon/state/state.json";
+const HIGH_REASONING_STORY_POINTS: u32 = 5;
+const EVENTS_FILE: &str = ".echelon/state/events.log";
+
+static PAUSED: AtomicBool = AtomicBool::new(false);
 
 
-pub async fn start(provider: Option<&str>, project_path: PathBuf){
-
-    let model_client = get_model_client(provider);
-    execute_module(".echelon/tasks/bootstrap-module.yaml", &project_path, model_client).await;
+struct Run {
+    state_path: PathBuf,
+    queue: VecDeque<String>,
+    resumed: Option<Graph>,
+    dump_tx: mpsc::Sender<DumpMsg>,
+    dump_handle: JoinHandle<()>,
+    log: JoinHandle<()>,
 }
 
+struct ModuleRun {
+    id: String,
+    graph: Arc<Mutex<Graph>>,
+    handler: Arc<ToolExecutionHandler>,
+    snapshots: state_store::SnapshotWriter,
+}
 
-async fn execute_module(module_path: &str, project_path: &Path, model_client: Arc<dyn ModelClient>) {
-    let (graph, module_id) = match state_store::load(&project_path.join(".echelon/state/state.json")).unwrap() {
-        Some(state) => {
-            if !state.modules.completed.is_empty() {
-                println!("Every module has already completed.");
-                return;
-            }
-            let module_id = state.modules.current.clone().expect("state.json has no current module");
-            println!("Resuming {module_id} from the saved state.");
-            (graph_from_state(state.graph), module_id)
-        }
-        None => {
-            let module = load_module(project_path.join(module_path)).unwrap();
-            let module_id = module.id.clone();
-            (create_graph_from_module(module), module_id)
+pub async fn start(provider: Option<&str>, project_path: PathBuf) {
+    let setup = match get_model_setup(provider, &project_path) {
+        Ok(setup) => setup,
+        Err(e) => {
+            eprintln!("{e}");
+            return;
         }
     };
-    let graph = Arc::new(std::sync::Mutex::new(graph));
-    //let top_ord_nodes = graph.lock().await.ord_nodes.clone();
-    let mut set =JoinSet::new();
-    let graph_clone = Arc::clone(&graph);
-    let tool_execution_handler = Arc::new(ToolExecutionHandler::new(project_path, graph_clone));
+    let concurrency = Arc::new(Semaphore::new(setup.concurrency));
+    let run = match prepare_run(&project_path) {
+        Ok(run) => run,
+        Err(e) => {
+            eprintln!("{e}");
+            return;
+        }
+    };
+    let Run { state_path, mut queue, mut resumed, dump_tx, dump_handle, log } = run;
+
+    let mut finished = false;
+    while let Some(module_id) = queue.pop_front() {
+        let graph = match resumed.take() {
+            Some(graph) => graph,
+            None => match plan::find_module(&project_path, &module_id) {
+                Ok(module) => create_graph_from_module(module),
+                Err(e) => {
+                    eprintln!("{e}");
+                    break;
+                }
+            },
+        };
+        let module = prepare_module(&project_path, &state_path, module_id.clone(), graph);
+        if !run_module(module, &project_path, &setup, &concurrency, &dump_tx).await {
+            break;
+        }
+        if module_id == plan::BOOTSTRAP_MODULE {
+            queue = match plan::modules_after(&project_path, &module_id) {
+                Ok(queue) => queue,
+                Err(e) => {
+                    eprintln!("{e}");
+                    break;
+                }
+            };
+        }
+        finished = queue.is_empty();
+    }
+    if finished {
+        println!("All modules completed.");
+    }
+    drop(dump_tx);
+    let _ = dump_handle.await;
+    events::emit(Event::RunFinished);
+    let _ = log.await;
+}
+
+fn prepare_run(project_path: &Path) -> Result<Run, String> {
+    let state_path = project_path.join(STATE_FILE);
+    let (queue, resumed) = match state_store::load(&state_path)? {
+        Some(state) => {
+            println!("Resuming {} from the saved state.", state.module);
+            (plan::modules_from(project_path, &state.module)?, Some(graph_from_state(state.graph)))
+        }
+        None => (plan::modules_from(project_path, plan::BOOTSTRAP_MODULE)?, None),
+    };
     let (dump_tx, dump_handle) = conversation_utils::spawn(project_path.to_path_buf());
-    let snapshots = state_store::spawn(project_path.join(".echelon/state/state.json"), Arc::clone(&graph), 1, module_id);
+    let log = events::spawn_log(project_path.join(EVENTS_FILE));
+    Ok(Run { state_path, queue, resumed, dump_tx, dump_handle, log })
+}
+
+fn prepare_module(project_path: &Path, state_path: &Path, id: String, graph: Graph) -> ModuleRun {
+    let phase = if id == plan::BOOTSTRAP_MODULE { 1 } else { 2 };
+    let graph = Arc::new(Mutex::new(graph));
+    let handler = Arc::new(ToolExecutionHandler::new(project_path, Arc::clone(&graph)));
+    let snapshots = state_store::spawn(state_path.to_path_buf(), Arc::clone(&graph), phase, id.clone());
+    ModuleRun { id, graph, handler, snapshots }
+}
+
+async fn run_module(module: ModuleRun, project_path: &Path, setup: &ModelSetup, concurrency: &Arc<Semaphore>, dump_tx: &mpsc::Sender<DumpMsg>) -> bool {
+    let ModuleRun { id, graph, handler: tool_execution_handler, snapshots } = module;
+    let mut set = JoinSet::new();
+    events::emit(Event::ModuleStarted { module: id.clone() });
     loop {
-        while set.len() < CONCURRENY_LIMIT {
-            
-            let curr_node = graph.lock().unwrap().ord_nodes.pop();
-            if let Some(node) = curr_node{
-                if matches!(graph.lock().unwrap().node_state.get(&node), Some(State::Completed(_))) {
+        while !PAUSED.load(Ordering::SeqCst) {
+            let curr_node = locked(&graph).ord_nodes.pop();
+            let Some(node) = curr_node else { break };
+            if matches!(locked(&graph).node_state.get(&node), Some(State::Completed(_))) {
+                continue
+            }
+
+            let parents = locked(&graph).check_dependencies_state(&node);
+            match parents {
+                State::Completed(_) | State::Executing => {}
+                State::Failed(blocker) => {
+                    fail(&graph, &node, format!("blocked by {blocker}"));
                     continue
                 }
-                
-                let mut parents_state = graph.lock().unwrap().check_dependencies_state(&node);
-                if parents_state == State::Waiting {
-                    panic!("Somehow we picked up a child node - check the topological sort and actual expected value");
+                _ => {
+                    eprintln!("ERROR: {node} was reached before the tasks it depends on were started");
+                    continue
                 }
-                
-                
-
-                while parents_state == State::Executing {
-                    println!("{node} is waiting");
-                    tokio::time::sleep(Duration::from_secs(10)).await;
-                    parents_state = graph.lock().unwrap().check_dependencies_state(&node);
-                }
-
-                let interrupted = matches!(graph.lock().unwrap().node_state.get(&node), Some(State::Interrupted));
-                graph.lock().unwrap().set_state(&node, State::Executing);                
-                let graph_clone = Arc::clone(&graph);
-                
-                let handler = Arc::clone(&tool_execution_handler);
-                let model_client_clone = Arc::clone(&model_client);
-                let dump_tx_clone = dump_tx.clone();
-                set.spawn(execute_node_or_wait(node.clone(), handler, graph_clone,model_client_clone, project_path.to_path_buf(), dump_tx_clone, interrupted));
-                println!("{node} has been spawned");
             }
-            else {
-                println!("Empty queue!");
-                break;
-            }
+
+            let interrupted = {
+                let mut lock = locked(&graph);
+                let interrupted = matches!(lock.node_state.get(&node), Some(State::Interrupted));
+                lock.set_state(&node, State::Executing);
+                interrupted
+            };
+            let graph_clone = Arc::clone(&graph);
+            let handler = Arc::clone(&tool_execution_handler);
+            let model_client_clone = Arc::clone(&setup.client);
+            let model_config_clone = setup.config.clone();
+            let concurrency_clone = Arc::clone(concurrency);
+            let dump_tx_clone = dump_tx.clone();
+            set.spawn(execute_node_or_wait(node, handler, graph_clone, model_client_clone, model_config_clone, concurrency_clone, project_path.to_path_buf(), dump_tx_clone, interrupted));
         }
         match set.join_next().await {
             Some(Ok(())) => continue,
@@ -98,23 +173,67 @@ async fn execute_module(module_path: &str, project_path: &Path, model_client: Ar
             None => break,
         }
     }
-    drop(dump_tx);
-    let _ = dump_handle.await;
-    snapshots.finish().await;
+    let (completed, failed, unfinished) = tally(&locked(&graph));
+    let ending = if PAUSED.load(Ordering::SeqCst) {
+        state_store::Ending::Paused
+    } else if failed == 0 && unfinished == 0 {
+        state_store::Ending::Completed
+    } else {
+        state_store::Ending::Stopped
+    };
+    let label = match &ending {
+        state_store::Ending::Paused => "paused",
+        state_store::Ending::Completed => "completed",
+        state_store::Ending::Stopped => "stopped",
+    };
+    events::emit(Event::ModuleFinished { module: id, ending: label.to_string(), completed, failed, unfinished });
+    let passed = matches!(ending, state_store::Ending::Completed);
+    snapshots.finish(ending).await;
+    passed
 }
 
-async fn execute_node_or_wait(node: String, handler: Arc<ToolExecutionHandler>, graph: Arc<Mutex<Graph>>,  model_client: Arc<dyn ModelClient>, project_path: PathBuf, dump_tx: mpsc::Sender<DumpMsg>, interrupted: bool){
+async fn execute_node_or_wait(node: String, handler: Arc<ToolExecutionHandler>, graph: Arc<Mutex<Graph>>, model_client: SharedModelClient, base_config: ModelConfig, concurrency: Arc<Semaphore>, project_path: PathBuf, dump_tx: mpsc::Sender<DumpMsg>, interrupted: bool){
 
-    let (agent_name, task_prompt, temperature)= {
-    let lock = graph.lock().unwrap(); 
-    let task = lock.nodes.get(&node).unwrap();
-    (task.agent.clone(), Arc::clone(&task.task_prompt), task.temperature)
+    loop {
+        if PAUSED.load(Ordering::SeqCst) {
+            return;
+        }
+        let parents = locked(&graph).check_dependencies_state(&node);
+        match parents {
+            State::Completed(_) => break,
+            State::Failed(blocker) => {
+                fail(&graph, &node, format!("blocked by {blocker}"));
+                return;
+            }
+            _ => tokio::time::sleep(PARENT_POLL).await,
+        }
+    }
+
+    let Ok(_permit) = concurrency.acquire().await else { return };
+    if PAUSED.load(Ordering::SeqCst) {
+        return;
+    }
+
+    let task = locked(&graph).nodes.get(&node).map(|task| (task.agent.clone(), Arc::clone(&task.task_prompt), task.temperature, task.literal, task.extra_tools.clone(), task.story_points));
+    let Some((agent_name, task_prompt, temperature, literal, extra_tools, story_points)) = task else {
+        fail(&graph, &node, String::from("the task is missing from the graph"));
+        return;
     };
-    let content = resolve_task_prompt(task_prompt, &project_path);
-    let agent: &AgentPrompt = agent_system_prompt(&agent_name).unwrap();
-    let schema = handler.definitions();
-    let system_prompt = agent.system_prompt;
-    let model_config = ModelConfig { provider: String::from("local"), model: String::from("None"), temperature: Some(temperature), enable_thinking: Some(true) } ;
+    let Some(agent): Option<&AgentPrompt> = agent_system_prompt(&agent_name) else {
+        fail(&graph, &node, format!("unknown agent {agent_name}"));
+        return;
+    };
+    events::emit(Event::NodeStarted { node: node.clone(), agent: agent_name.clone() });
+    let content = resolve_task_prompt(task_prompt, literal, &project_path);
+    let (summaries, lld) = {
+        let lock = locked(&graph);
+        (lock.parent_summaries(&node), lock.lld.clone())
+    };
+    let content = context::task_prompt(content, &summaries, &agent.frontmatter.context, &lld, &project_path);
+    let tools: Vec<String> = agent.frontmatter.tools.iter().chain(&extra_tools).cloned().collect();
+    let schema = handler.definitions_for(&tools);
+    let system_prompt = context::system_prompt(agent, &agent_name, &project_path);
+    let model_config = ModelConfig { temperature: Some(temperature), enable_thinking: Some(story_points >= HIGH_REASONING_STORY_POINTS), ..base_config };
 
     let (content, restored) = if interrupted {
         let path = conversation_utils::dump_path(&project_path, &agent_name, &node);
@@ -123,40 +242,96 @@ async fn execute_node_or_wait(node: String, handler: Arc<ToolExecutionHandler>, 
         (content, None)
     };
     match &restored {
-        Some(turns) => conversation_utils::send_turn(&dump_tx, &agent_name, &node, turns.last().unwrap(), &[]).await,
+        Some(turns) => {
+            if let Some(turn) = turns.last() {
+                conversation_utils::send_turn(&dump_tx, &agent_name, &node, turn, &[]).await;
+            }
+        }
         None => {
             let _ = dump_tx.send(DumpMsg::Attempt { agent: agent_name.clone(), node_id: node.clone(), attempt: 1 }).await;
         }
     }
 
-    AgentRuntime::run(system_prompt, schema, content, agent_name, model_config, model_client, handler, node, 20, project_path, dump_tx, restored).await;
-
+    let result = AgentRuntime::run(&system_prompt, schema, content, agent_name, model_config, model_client, handler, node.clone(), 20, project_path, dump_tx, restored).await;
+    match result.outcome {
+        RunOutcome::Completed => {
+            if matches!(locked(&graph).node_state.get(&node), Some(State::Completed(_))) {
+                events::emit(Event::NodeCompleted { node });
+            }
+        }
+        RunOutcome::Failed(reason @ (FailureReason::QuotaExhausted(_) | FailureReason::ProviderUnavailable(_))) => {
+            let reason = reason.to_string();
+            locked(&graph).set_state(&node, State::Interrupted);
+            PAUSED.store(true, Ordering::SeqCst);
+            events::emit(Event::NodeInterrupted { node, reason: reason.clone() });
+            events::emit(Event::RunPaused { reason });
+        }
+        RunOutcome::Failed(reason) => fail(&graph, &node, reason.to_string()),
+    }
 }
 
-fn resolve_task_prompt(task_prompt:Arc<str>, project_path: &PathBuf) -> Arc<str>{
+fn locked(graph: &Mutex<Graph>) -> MutexGuard<'_, Graph> {
+    graph.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn fail(graph: &Mutex<Graph>, node: &String, reason: String) {
+    locked(graph).set_state(node, State::Failed(reason.clone()));
+    events::emit(Event::NodeFailed { node: node.clone(), reason });
+}
+
+fn tally(graph: &Graph) -> (usize, usize, usize) {
+    let completed = graph.node_state.values().filter(|state| matches!(state, State::Completed(_))).count();
+    let failed = graph.node_state.values().filter(|state| matches!(state, State::Failed(_))).count();
+    (completed, failed, graph.node_state.len() - completed - failed)
+}
+
+fn resolve_task_prompt(task_prompt:Arc<str>, literal: bool, project_path: &PathBuf) -> Arc<str>{
+    if literal {
+        return task_prompt;
+    }
     let resolved: Cow<str> = PATTERN.replace_all(&task_prompt, |cap: &regex::Captures| {
-    let path = project_path.join(&cap[1]);
-    std::fs::read_to_string(&path)
-        .unwrap_or_else(|_| format!("Unable to fetch {}", &cap[1]))
-        });
+        let target = cap[1].trim();
+        fetch_placeholder(project_path, target).unwrap_or_else(|_| format!("Unable to fetch {target}"))
+    });
     match resolved {
     Cow::Borrowed(_) => task_prompt,      // reuse the Arc, zero copy
     Cow::Owned(s) => Arc::from(s),   // one copy, only when placeholders matched
     }
 }
 
-fn get_model_client(provider: Option<&str>) -> SharedModelClient {
-    match provider {
-        Some(_) => MockModelClient::all_tools_script(),
-        None => MockModelClient::all_tools_script()
+fn fetch_placeholder(project_path: &Path, target: &str) -> Result<String, String> {
+    let path = resolve_within(project_path, target)?;
+    if !target.ends_with('/') {
+        return std::fs::read_to_string(path).map_err(|e| e.to_string());
     }
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&path)
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|file| file.is_file())
+        .collect();
+    files.sort();
+    let directory = target.trim_end_matches('/');
+    let sections: Vec<String> = files
+        .iter()
+        .filter_map(|file| {
+            let name = file.file_name()?.to_string_lossy().into_owned();
+            let content = std::fs::read_to_string(file).ok()?;
+            Some(format!("### {directory}/{name}\n\n{}", content.trim_end()))
+        })
+        .collect();
+    if sections.is_empty() {
+        return Err(format!("no files in {target}"));
+    }
+    Ok(sections.join("\n\n"))
 }
-
 
 fn graph_from_state(mut g: Graph) -> Graph {
     for state in g.node_state.values_mut() {
         if *state == State::Executing {
             *state = State::Interrupted;
+        } else if matches!(state, State::Failed(_)) {
+            *state = State::Waiting;
         }
     }
     g.topological_sort();
@@ -171,6 +346,7 @@ fn create_graph_from_module(module: Module) -> Graph{
         ord_nodes: vec!(),
         node_state: states,
         changed: Default::default(),
+        lld: module.lld,
     };
     g.topological_sort();
     g

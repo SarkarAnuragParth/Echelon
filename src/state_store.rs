@@ -1,8 +1,7 @@
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -10,7 +9,7 @@ use tokio::task::JoinHandle;
 
 use crate::tools::graph::Graph;
 
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Status {
@@ -24,65 +23,63 @@ pub struct Harness {
     pub status: Status,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Modules {
-    pub order: Vec<String>,
-    pub completed: Vec<String>,
-    pub current: Option<String>,
-}
-
 #[derive(Serialize, Deserialize)]
 pub struct StateFile {
     pub schema_version: u32,
     pub harness: Harness,
-    pub modules: Modules,
+    pub module: String,
     pub graph: Graph,
+}
+
+pub enum Ending {
+    Completed,
+    Stopped,
+    Paused,
 }
 
 pub struct SnapshotWriter {
     handle: JoinHandle<()>,
     changed: Arc<Notify>,
-    finished: Arc<AtomicBool>,
+    ending: Arc<Mutex<Option<Ending>>>,
 }
 
 pub fn spawn(path: PathBuf, graph: Arc<Mutex<Graph>>, phase: u8, module: String) -> SnapshotWriter {
-    let changed = Arc::clone(&graph.lock().unwrap().changed);
-    let finished = Arc::new(AtomicBool::new(false));
-    let (changed_task, finished_task) = (Arc::clone(&changed), Arc::clone(&finished));
+    let changed = Arc::clone(&graph.lock().unwrap_or_else(PoisonError::into_inner).changed);
+    let ending: Arc<Mutex<Option<Ending>>> = Arc::new(Mutex::new(None));
+    let (changed_task, ending_task) = (Arc::clone(&changed), Arc::clone(&ending));
 
     let handle = tokio::spawn(async move {
-        let harness = Harness { phase, status: Status::Running };
-        let mut modules = Modules { order: vec![module.clone()], completed: vec![], current: Some(module) };
-        save(&path, &graph, &harness, &modules).await;
+        let mut harness = Harness { phase, status: Status::Running };
+        save(&path, &graph, &harness, &module).await;
         loop {
             changed_task.notified().await;
-            let last = finished_task.load(Ordering::SeqCst);
-            if last {
-                modules.completed.extend(modules.current.take());
+            let end = ending_task.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if matches!(end, Some(Ending::Paused)) {
+                harness.status = Status::Paused;
             }
-            save(&path, &graph, &harness, &modules).await;
-            if last {
+            save(&path, &graph, &harness, &module).await;
+            if end.is_some() {
                 break;
             }
         }
     });
-    SnapshotWriter { handle, changed, finished }
+    SnapshotWriter { handle, changed, ending }
 }
 
 impl SnapshotWriter {
-    pub async fn finish(self) {
-        self.finished.store(true, Ordering::SeqCst);
+    pub async fn finish(self, ending: Ending) {
+        *self.ending.lock().unwrap_or_else(PoisonError::into_inner) = Some(ending);
         self.changed.notify_one();
         let _ = self.handle.await;
     }
 }
 
-async fn save(path: &Path, graph: &Mutex<Graph>, harness: &Harness, modules: &Modules) {
+async fn save(path: &Path, graph: &Mutex<Graph>, harness: &Harness, module: &str) {
     let state = StateFile {
         schema_version: SCHEMA_VERSION,
         harness: harness.clone(),
-        modules: modules.clone(),
-        graph: graph.lock().unwrap().clone(),
+        module: module.to_string(),
+        graph: graph.lock().unwrap_or_else(PoisonError::into_inner).clone(),
     };
     let path = path.to_path_buf();
     let save = move || {

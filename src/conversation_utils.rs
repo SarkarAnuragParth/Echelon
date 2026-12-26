@@ -194,6 +194,9 @@ pub fn dump_path(project_root: &Path, agent: &str, node_id: &str) -> PathBuf {
 }
 
 pub fn resume(path: &Path, prompt: Arc<str>) -> (Arc<str>, Option<Vec<Turn>>) {
+    if !path.exists() {
+        return (prompt, None);
+    }
     let read = read_turns(path);
     if let Ok(mut turns) = read {
         if turns.len() > 1 {

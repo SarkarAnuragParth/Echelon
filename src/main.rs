@@ -1,3 +1,4 @@
+use echelon_runtime::cli;
 use echelon_runtime::scaffold;
 use echelon_runtime::orchestrator;
 
@@ -32,13 +33,20 @@ async fn main() {
         // goes straight to `echelon start` never needs to have run init.
         "start" => {
             if !root.join(".echelon/state/state.json").exists() {
-                if let Err(e) = scaffold::ensure(&root).await {
+                if !root.join(".echelon").exists() {
+                    if let Err(e) = scaffold::ensure(&root).await {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                }
+                println!("Project ready at {}.", root.display());
+                if let Err(e) = cli::await_user_inputs(&root).await {
                     eprintln!("{e}");
                     std::process::exit(1);
                 }
+            } else {
+                println!("Resuming the project at {}.", root.display());
             }
-            
-            println!("Project ready at {}.", root.display());
             orchestrator::start(None,root).await;
         }
         _ => usage(),

@@ -9,7 +9,7 @@ use tokio::process::Command;
 use crate::tool_execution_handler::ToolCallContext;
 use crate::tools::process::CommandExecutor;
 
-const TIMEOUT: Duration = Duration::from_secs(120);
+const TIMEOUT: Duration = Duration::from_secs(240);
 
 pub struct NoSandbox {
     project_root: PathBuf,

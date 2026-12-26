@@ -11,3 +11,6 @@ pub mod tool_execution_handler;
 pub mod tools;
 pub mod conversation_utils;
 pub mod state_store;
+pub mod events;
+pub mod context;
+pub mod plan;
